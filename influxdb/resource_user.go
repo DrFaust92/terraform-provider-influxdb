@@ -15,6 +15,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/types"
+	"github.com/hashicorp/terraform-plugin-log/tflog"
 	"github.com/influxdata/influxdb/client"
 )
 
@@ -171,21 +172,21 @@ func (r *userResource) Create(ctx context.Context, req resource.CreateRequest, r
 		adminPrivileges = " WITH ALL PRIVILEGES"
 	}
 
-	if err := exec(r.conn, fmt.Sprintf("CREATE USER %q WITH PASSWORD %s%s", name, quoteString(password), adminPrivileges)); err != nil {
-		resp.Diagnostics.AddError("Unable to create user", err.Error())
+	if err := exec(maskPassword(ctx, password), r.conn, fmt.Sprintf("CREATE USER %q WITH PASSWORD %s%s", name, quoteString(password), adminPrivileges)); err != nil {
+		resp.Diagnostics.AddError("Unable to create user", fmt.Sprintf("user %q: %s", name, err))
 		return
 	}
 
 	for _, g := range plan.Grants {
-		if err := grantPrivilegeOn(r.conn, g.Privilege.ValueString(), g.Database.ValueString(), name); err != nil {
-			resp.Diagnostics.AddError("Unable to grant privilege", err.Error())
+		if err := grantPrivilegeOn(ctx, r.conn, g.Privilege.ValueString(), g.Database.ValueString(), name); err != nil {
+			resp.Diagnostics.AddError("Unable to grant privilege", fmt.Sprintf("%s on database %q to user %q: %s", g.Privilege.ValueString(), g.Database.ValueString(), name, err))
 			return
 		}
 	}
 
 	plan.ID = types.StringValue(name)
 	plan.PasswordWO = types.StringNull()
-	if found := r.read(&plan, &resp.Diagnostics); !found && !resp.Diagnostics.HasError() {
+	if found := r.read(ctx, &plan, &resp.Diagnostics); !found && !resp.Diagnostics.HasError() {
 		resp.Diagnostics.AddError("User not found", fmt.Sprintf("user %q was not found after creating it", name))
 	}
 	if resp.Diagnostics.HasError() {
@@ -201,7 +202,7 @@ func (r *userResource) Read(ctx context.Context, req resource.ReadRequest, resp 
 		return
 	}
 
-	found := r.read(&state, &resp.Diagnostics)
+	found := r.read(ctx, &state, &resp.Diagnostics)
 	if resp.Diagnostics.HasError() {
 		return
 	}
@@ -231,8 +232,8 @@ func (r *userResource) Update(ctx context.Context, req resource.UpdateRequest, r
 		if !config.PasswordWO.IsNull() {
 			password = config.PasswordWO.ValueString()
 		}
-		if err := exec(r.conn, fmt.Sprintf("SET PASSWORD FOR %q = %s", name, quoteString(password))); err != nil {
-			resp.Diagnostics.AddError("Unable to set password", err.Error())
+		if err := exec(maskPassword(ctx, password), r.conn, fmt.Sprintf("SET PASSWORD FOR %q = %s", name, quoteString(password))); err != nil {
+			resp.Diagnostics.AddError("Unable to set password", fmt.Sprintf("user %q: %s", name, err))
 			return
 		}
 	}
@@ -240,24 +241,24 @@ func (r *userResource) Update(ctx context.Context, req resource.UpdateRequest, r
 	if !plan.Admin.IsUnknown() && !plan.Admin.Equal(state.Admin) {
 		var err error
 		if plan.Admin.ValueBool() {
-			err = exec(r.conn, fmt.Sprintf("GRANT ALL PRIVILEGES TO %q", name))
+			err = exec(ctx, r.conn, fmt.Sprintf("GRANT ALL PRIVILEGES TO %q", name))
 		} else {
-			err = exec(r.conn, fmt.Sprintf("REVOKE ALL PRIVILEGES FROM %q", name))
+			err = exec(ctx, r.conn, fmt.Sprintf("REVOKE ALL PRIVILEGES FROM %q", name))
 		}
 		if err != nil {
-			resp.Diagnostics.AddError("Unable to change admin privileges", err.Error())
+			resp.Diagnostics.AddError("Unable to change admin privileges", fmt.Sprintf("user %q: %s", name, err))
 			return
 		}
 	}
 
-	if err := updateGrants(r.conn, name, state.Grants, plan.Grants); err != nil {
-		resp.Diagnostics.AddError("Unable to update grants", err.Error())
+	if err := updateGrants(ctx, r.conn, name, state.Grants, plan.Grants); err != nil {
+		resp.Diagnostics.AddError("Unable to update grants", fmt.Sprintf("user %q: %s", name, err))
 		return
 	}
 
 	plan.ID = types.StringValue(name)
 	plan.PasswordWO = types.StringNull()
-	if found := r.read(&plan, &resp.Diagnostics); !found && !resp.Diagnostics.HasError() {
+	if found := r.read(ctx, &plan, &resp.Diagnostics); !found && !resp.Diagnostics.HasError() {
 		resp.Diagnostics.AddError("User not found", fmt.Sprintf("user %q was not found after updating it", name))
 	}
 	if resp.Diagnostics.HasError() {
@@ -273,8 +274,8 @@ func (r *userResource) Delete(ctx context.Context, req resource.DeleteRequest, r
 		return
 	}
 
-	if err := exec(r.conn, fmt.Sprintf("DROP USER %q", state.ID.ValueString())); err != nil {
-		resp.Diagnostics.AddError("Unable to drop user", err.Error())
+	if err := exec(ctx, r.conn, fmt.Sprintf("DROP USER %q", state.ID.ValueString())); err != nil {
+		resp.Diagnostics.AddError("Unable to drop user", fmt.Sprintf("user %q: %s", state.ID.ValueString(), err))
 	}
 }
 
@@ -286,14 +287,14 @@ func (r *userResource) ImportState(ctx context.Context, req resource.ImportState
 
 // read refreshes the admin flag and grants of the user in m from the server.
 // It reports whether the user exists.
-func (r *userResource) read(m *userModel, diags interface{ AddError(string, string) }) bool {
+func (r *userResource) read(ctx context.Context, m *userModel, diags interface{ AddError(string, string) }) bool {
 	name := m.ID.ValueString()
 
 	// InfluxDB has no command to check for a single user, so the list of all
 	// users is searched.
-	resp, err := queryResponse(r.conn, "SHOW USERS")
+	resp, err := queryResponse(ctx, r.conn, "SHOW USERS")
 	if err != nil {
-		diags.AddError("Unable to read users", err.Error())
+		diags.AddError("Unable to read users", fmt.Sprintf("user %q: %s", name, err))
 		return false
 	}
 
@@ -311,17 +312,23 @@ func (r *userResource) read(m *userModel, diags interface{ AddError(string, stri
 		return false
 	}
 
-	grants, err := readGrants(r.conn, name)
+	grants, err := readGrants(ctx, r.conn, name)
 	if err != nil {
-		diags.AddError("Unable to read grants", err.Error())
+		diags.AddError("Unable to read grants", fmt.Sprintf("user %q: %s", name, err))
 		return false
 	}
 	m.Grants = grants
 	return true
 }
 
-func readGrants(conn *client.Client, name string) ([]grantModel, error) {
-	resp, err := queryResponse(conn, fmt.Sprintf("SHOW GRANTS FOR %q", name))
+// maskPassword masks the password, as it appears in a statement, in the logs
+// written with the returned context.
+func maskPassword(ctx context.Context, password string) context.Context {
+	return tflog.MaskAllFieldValuesStrings(ctx, quoteString(password))
+}
+
+func readGrants(ctx context.Context, conn *client.Client, name string) ([]grantModel, error) {
+	resp, err := queryResponse(ctx, conn, fmt.Sprintf("SHOW GRANTS FOR %q", name))
 	if err != nil {
 		return nil, err
 	}
@@ -342,7 +349,7 @@ func readGrants(conn *client.Client, name string) ([]grantModel, error) {
 }
 
 // updateGrants revokes, changes and adds grants so the user has the planned ones.
-func updateGrants(conn *client.Client, user string, old, planned []grantModel) error {
+func updateGrants(ctx context.Context, conn *client.Client, user string, old, planned []grantModel) error {
 	plannedByDB := map[string]string{}
 	for _, g := range planned {
 		plannedByDB[g.Database.ValueString()] = g.Privilege.ValueString()
@@ -355,16 +362,16 @@ func updateGrants(conn *client.Client, user string, old, planned []grantModel) e
 	for db, privilege := range oldByDB {
 		newPrivilege, ok := plannedByDB[db]
 		if !ok {
-			if err := exec(conn, fmt.Sprintf("REVOKE %s ON %q FROM %q", privilege, db, user)); err != nil {
+			if err := exec(ctx, conn, fmt.Sprintf("REVOKE %s ON %q FROM %q", privilege, db, user)); err != nil {
 				return err
 			}
 		} else if newPrivilege != privilege {
 			// GRANT adds to the existing privilege (READ plus WRITE is ALL), so
 			// the old one is revoked first.
-			if err := exec(conn, fmt.Sprintf("REVOKE %s ON %q FROM %q", privilege, db, user)); err != nil {
+			if err := exec(ctx, conn, fmt.Sprintf("REVOKE %s ON %q FROM %q", privilege, db, user)); err != nil {
 				return err
 			}
-			if err := grantPrivilegeOn(conn, newPrivilege, db, user); err != nil {
+			if err := grantPrivilegeOn(ctx, conn, newPrivilege, db, user); err != nil {
 				return err
 			}
 		}
@@ -372,7 +379,7 @@ func updateGrants(conn *client.Client, user string, old, planned []grantModel) e
 
 	for db, privilege := range plannedByDB {
 		if _, ok := oldByDB[db]; !ok {
-			if err := grantPrivilegeOn(conn, privilege, db, user); err != nil {
+			if err := grantPrivilegeOn(ctx, conn, privilege, db, user); err != nil {
 				return err
 			}
 		}
@@ -380,6 +387,6 @@ func updateGrants(conn *client.Client, user string, old, planned []grantModel) e
 	return nil
 }
 
-func grantPrivilegeOn(conn *client.Client, privilege, database, user string) error {
-	return exec(conn, fmt.Sprintf("GRANT %s ON %q TO %q", privilege, database, user))
+func grantPrivilegeOn(ctx context.Context, conn *client.Client, privilege, database, user string) error {
+	return exec(ctx, conn, fmt.Sprintf("GRANT %s ON %q TO %q", privilege, database, user))
 }

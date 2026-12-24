@@ -7,6 +7,7 @@ import (
 
 	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/influxdata/influxdb/client"
+	"github.com/influxdata/influxdb/models"
 	"github.com/influxdata/influxql"
 )
 
@@ -23,14 +24,23 @@ func quoteString(s string) string {
 	return "'" + stringLiteralEscaper.Replace(s) + "'"
 }
 
+// resultSeries returns the series of the first result, or nil when the
+// response has no result, so callers never index an empty response.
+func resultSeries(resp *client.Response) []models.Row {
+	if resp == nil || len(resp.Results) == 0 {
+		return nil
+	}
+	return resp.Results[0].Series
+}
+
 // firstSeriesValues returns the rows of the first series of the first result, or nil when the
 // query returned no series (e.g. SHOW USERS on a server without users).
 func firstSeriesValues(resp *client.Response) [][]interface{} {
-	if resp == nil || len(resp.Results) == 0 || len(resp.Results[0].Series) == 0 {
+	series := resultSeries(resp)
+	if len(series) == 0 {
 		return nil
 	}
-
-	return resp.Results[0].Series[0].Values
+	return series[0].Values
 }
 
 // keepEquivalentDuration returns the prior duration string when it denotes the

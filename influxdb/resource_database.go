@@ -154,14 +154,14 @@ func (r *databaseResource) Create(ctx context.Context, req resource.CreateReques
 	}
 
 	name := plan.Name.ValueString()
-	if err := exec(r.conn, fmt.Sprintf("CREATE DATABASE %q", name)); err != nil {
-		resp.Diagnostics.AddError("Unable to create database", err.Error())
+	if err := exec(ctx, r.conn, fmt.Sprintf("CREATE DATABASE %q", name)); err != nil {
+		resp.Diagnostics.AddError("Unable to create database", fmt.Sprintf("database %q: %s", name, err))
 		return
 	}
 
 	for _, rp := range plan.RetentionPolicies {
-		if err := upsertRetentionPolicy(r.conn, rp, name); err != nil {
-			resp.Diagnostics.AddError("Unable to create retention policy", err.Error())
+		if err := upsertRetentionPolicy(ctx, r.conn, rp, name); err != nil {
+			resp.Diagnostics.AddError("Unable to create retention policy", fmt.Sprintf("retention policy %q on database %q: %s", rp.Name.ValueString(), name, err))
 			return
 		}
 	}
@@ -177,9 +177,9 @@ func (r *databaseResource) Read(ctx context.Context, req resource.ReadRequest, r
 		return
 	}
 
-	exists, err := databaseExists(r.conn, state.ID.ValueString())
+	exists, err := databaseExists(ctx, r.conn, state.ID.ValueString())
 	if err != nil {
-		resp.Diagnostics.AddError("Unable to read databases", err.Error())
+		resp.Diagnostics.AddError("Unable to read databases", fmt.Sprintf("database %q: %s", state.ID.ValueString(), err))
 		return
 	}
 	if !exists {
@@ -212,8 +212,8 @@ func (r *databaseResource) Update(ctx context.Context, req resource.UpdateReques
 	// Policies no longer configured are dropped.
 	for _, rp := range state.RetentionPolicies {
 		if !newRPs[rp.Name.ValueString()] {
-			if err := exec(r.conn, fmt.Sprintf("DROP RETENTION POLICY %q ON %q", rp.Name.ValueString(), name)); err != nil {
-				resp.Diagnostics.AddError("Unable to drop retention policy", err.Error())
+			if err := exec(ctx, r.conn, fmt.Sprintf("DROP RETENTION POLICY %q ON %q", rp.Name.ValueString(), name)); err != nil {
+				resp.Diagnostics.AddError("Unable to drop retention policy", fmt.Sprintf("retention policy %q on database %q: %s", rp.Name.ValueString(), name, err))
 				return
 			}
 		}
@@ -224,12 +224,12 @@ func (r *databaseResource) Update(ctx context.Context, req resource.UpdateReques
 	for _, rp := range plan.RetentionPolicies {
 		var err error
 		if oldRPs[rp.Name.ValueString()] {
-			err = retentionPolicyStatement(r.conn, "ALTER", rp, name)
+			err = retentionPolicyStatement(ctx, r.conn, "ALTER", rp, name)
 		} else {
-			err = upsertRetentionPolicy(r.conn, rp, name)
+			err = upsertRetentionPolicy(ctx, r.conn, rp, name)
 		}
 		if err != nil {
-			resp.Diagnostics.AddError("Unable to update retention policy", err.Error())
+			resp.Diagnostics.AddError("Unable to update retention policy", fmt.Sprintf("retention policy %q on database %q: %s", rp.Name.ValueString(), name, err))
 			return
 		}
 	}
@@ -245,8 +245,8 @@ func (r *databaseResource) Delete(ctx context.Context, req resource.DeleteReques
 		return
 	}
 
-	if err := exec(r.conn, fmt.Sprintf("DROP DATABASE %q", state.ID.ValueString())); err != nil {
-		resp.Diagnostics.AddError("Unable to drop database", err.Error())
+	if err := exec(ctx, r.conn, fmt.Sprintf("DROP DATABASE %q", state.ID.ValueString())); err != nil {
+		resp.Diagnostics.AddError("Unable to drop database", fmt.Sprintf("database %q: %s", state.ID.ValueString(), err))
 	}
 }
 
@@ -261,9 +261,9 @@ func (r *databaseResource) ImportState(ctx context.Context, req resource.ImportS
 // policies; their duration strings are kept when the server reports the same
 // duration in another form.
 func (r *databaseResource) readInto(ctx context.Context, m *databaseModel, prior []retentionPolicyModel, set func(context.Context, any) diag.Diagnostics, diags *diag.Diagnostics) {
-	rps, err := readRetentionPolicies(r.conn, m.ID.ValueString(), prior)
+	rps, err := readRetentionPolicies(ctx, r.conn, m.ID.ValueString(), prior)
 	if err != nil {
-		diags.AddError("Unable to read retention policies", err.Error())
+		diags.AddError("Unable to read retention policies", fmt.Sprintf("database %q: %s", m.ID.ValueString(), err))
 		return
 	}
 
@@ -272,10 +272,10 @@ func (r *databaseResource) readInto(ctx context.Context, m *databaseModel, prior
 	diags.Append(set(ctx, m)...)
 }
 
-func databaseExists(conn *client.Client, name string) (bool, error) {
+func databaseExists(ctx context.Context, conn *client.Client, name string) (bool, error) {
 	// InfluxDB has no command to check for a single database, so the list of
 	// all databases is searched.
-	resp, err := queryResponse(conn, "SHOW DATABASES")
+	resp, err := queryResponse(ctx, conn, "SHOW DATABASES")
 	if err != nil {
 		return false, err
 	}
@@ -288,7 +288,7 @@ func databaseExists(conn *client.Client, name string) (bool, error) {
 	return false, nil
 }
 
-func retentionPolicyStatement(conn *client.Client, verb string, rp retentionPolicyModel, database string) error {
+func retentionPolicyStatement(ctx context.Context, conn *client.Client, verb string, rp retentionPolicyModel, database string) error {
 	query := fmt.Sprintf("%s RETENTION POLICY %q ON %q DURATION %s REPLICATION %d", verb, rp.Name.ValueString(), database, rp.Duration.ValueString(), rp.Replication.ValueInt64())
 	if s := rp.ShardGroupDuration.ValueString(); s != "" {
 		query += " SHARD DURATION " + s
@@ -296,19 +296,19 @@ func retentionPolicyStatement(conn *client.Client, verb string, rp retentionPoli
 	if rp.Default.ValueBool() {
 		query += " DEFAULT"
 	}
-	return exec(conn, query)
+	return exec(ctx, conn, query)
 }
 
 // upsertRetentionPolicy creates the retention policy, or alters it if it already exists, e.g. the
 // "autogen" policy InfluxDB creates with every database.
-func upsertRetentionPolicy(conn *client.Client, rp retentionPolicyModel, database string) error {
-	resp, err := queryResponse(conn, fmt.Sprintf("SHOW RETENTION POLICIES ON %q", database))
+func upsertRetentionPolicy(ctx context.Context, conn *client.Client, rp retentionPolicyModel, database string) error {
+	resp, err := queryResponse(ctx, conn, fmt.Sprintf("SHOW RETENTION POLICIES ON %q", database))
 	if err != nil {
 		return err
 	}
 
 	verb := "CREATE"
-	for _, series := range resp.Results[0].Series {
+	for _, series := range resultSeries(resp) {
 		for _, values := range series.Values {
 			if len(values) > 0 && values[0] == rp.Name.ValueString() {
 				verb = "ALTER"
@@ -316,11 +316,11 @@ func upsertRetentionPolicy(conn *client.Client, rp retentionPolicyModel, databas
 		}
 	}
 
-	return retentionPolicyStatement(conn, verb, rp, database)
+	return retentionPolicyStatement(ctx, conn, verb, rp, database)
 }
 
-func readRetentionPolicies(conn *client.Client, database string, prior []retentionPolicyModel) ([]retentionPolicyModel, error) {
-	resp, err := queryResponse(conn, fmt.Sprintf("SHOW RETENTION POLICIES ON %q", database))
+func readRetentionPolicies(ctx context.Context, conn *client.Client, database string, prior []retentionPolicyModel) ([]retentionPolicyModel, error) {
+	resp, err := queryResponse(ctx, conn, fmt.Sprintf("SHOW RETENTION POLICIES ON %q", database))
 	if err != nil {
 		return nil, err
 	}
@@ -334,7 +334,7 @@ func readRetentionPolicies(conn *client.Client, database string, prior []retenti
 
 	rps := []retentionPolicyModel{}
 
-	for _, series := range resp.Results[0].Series {
+	for _, series := range resultSeries(resp) {
 		// Look columns up by name: InfluxDB 1.12 added futureWriteLimit and
 		// pastWriteLimit before "default", so positions differ between versions.
 		col := map[string]int{}
@@ -347,9 +347,10 @@ func readRetentionPolicies(conn *client.Client, database string, prior []retenti
 		}
 
 		for _, row := range series.Values {
-			replication, err := row[col["replicaN"]].(json.Number).Int64()
+			n, _ := row[col["replicaN"]].(json.Number)
+			replication, err := n.Int64()
 			if err != nil {
-				return nil, err
+				return nil, fmt.Errorf("SHOW RETENTION POLICIES: replicaN %v: %w", row[col["replicaN"]], err)
 			}
 
 			name, _ := row[col["name"]].(string)
