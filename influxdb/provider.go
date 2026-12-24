@@ -310,16 +310,22 @@ func stringOrEnv(v types.String, env, def string) string {
 	return def
 }
 
-// clientFromProviderData extracts the InfluxDB client passed to resources by Configure.
-func clientFromProviderData(data any) (*client.Client, error) {
-	if data == nil {
-		return nil, nil
+// clientResource is embedded in resources to receive the InfluxDB client that
+// the provider's Configure passes to them.
+type clientResource struct {
+	conn *client.Client
+}
+
+func (r *clientResource) Configure(_ context.Context, req resource.ConfigureRequest, resp *resource.ConfigureResponse) {
+	if req.ProviderData == nil {
+		return
 	}
-	conn, ok := data.(*client.Client)
+	conn, ok := req.ProviderData.(*client.Client)
 	if !ok {
-		return nil, fmt.Errorf("unexpected provider data type %T", data)
+		resp.Diagnostics.AddError("Unexpected provider data", fmt.Sprintf("unexpected provider data type %T", req.ProviderData))
+		return
 	}
-	return conn, nil
+	r.conn = conn
 }
 
 func exec(ctx context.Context, conn *client.Client, query string) error {

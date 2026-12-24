@@ -35,7 +35,7 @@ func newDatabaseResource() resource.Resource {
 }
 
 type databaseResource struct {
-	conn *client.Client
+	clientResource
 }
 
 type databaseModel struct {
@@ -135,15 +135,6 @@ func (r *databaseResource) ModifyPlan(ctx context.Context, req resource.ModifyPl
 	}
 
 	resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("retention_policies"), rps)...)
-}
-
-func (r *databaseResource) Configure(_ context.Context, req resource.ConfigureRequest, resp *resource.ConfigureResponse) {
-	conn, err := clientFromProviderData(req.ProviderData)
-	if err != nil {
-		resp.Diagnostics.AddError("Unexpected provider data", err.Error())
-		return
-	}
-	r.conn = conn
 }
 
 func (r *databaseResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
