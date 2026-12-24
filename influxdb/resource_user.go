@@ -31,7 +31,7 @@ func newUserResource() resource.Resource {
 }
 
 type userResource struct {
-	conn *client.Client
+	clientResource
 }
 
 type userModel struct {
@@ -143,15 +143,6 @@ func passwordRequiresReplace(_ context.Context, req planmodifier.StringRequest, 
 	resp.RequiresReplace = prior != planned && prior != hashSum(planned)
 }
 
-func (r *userResource) Configure(_ context.Context, req resource.ConfigureRequest, resp *resource.ConfigureResponse) {
-	conn, err := clientFromProviderData(req.ProviderData)
-	if err != nil {
-		resp.Diagnostics.AddError("Unexpected provider data", err.Error())
-		return
-	}
-	r.conn = conn
-}
-
 func (r *userResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
 	var plan, config userModel
 	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
@@ -161,11 +152,7 @@ func (r *userResource) Create(ctx context.Context, req resource.CreateRequest, r
 	}
 
 	name := plan.Name.ValueString()
-	password := plan.Password.ValueString()
-	// Write-only values are only available from the configuration.
-	if !config.PasswordWO.IsNull() {
-		password = config.PasswordWO.ValueString()
-	}
+	password := userPassword(plan, config)
 
 	adminPrivileges := ""
 	if plan.Admin.ValueBool() {
@@ -228,10 +215,7 @@ func (r *userResource) Update(ctx context.Context, req resource.UpdateRequest, r
 	// password only reaches Update when the prior state held its hash or
 	// nothing (see passwordRequiresReplace), so only state is updated then.
 	if !plan.PasswordWOVersion.Equal(state.PasswordWOVersion) {
-		password := plan.Password.ValueString()
-		if !config.PasswordWO.IsNull() {
-			password = config.PasswordWO.ValueString()
-		}
+		password := userPassword(plan, config)
 		if err := exec(maskPassword(ctx, password), r.conn, fmt.Sprintf("SET PASSWORD FOR %q = %s", name, quoteString(password))); err != nil {
 			resp.Diagnostics.AddError("Unable to set password", fmt.Sprintf("user %q: %s", name, err))
 			return
@@ -319,6 +303,15 @@ func (r *userResource) read(ctx context.Context, m *userModel, diags interface{ 
 	}
 	m.Grants = grants
 	return true
+}
+
+// userPassword returns password_wo when it is set, else password. Write-only
+// values are only available from the configuration.
+func userPassword(plan, config userModel) string {
+	if !config.PasswordWO.IsNull() {
+		return config.PasswordWO.ValueString()
+	}
+	return plan.Password.ValueString()
 }
 
 // maskPassword masks the password, as it appears in a statement, in the logs

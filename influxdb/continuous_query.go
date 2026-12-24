@@ -24,7 +24,7 @@ func newContinuousQueryResource() resource.Resource {
 }
 
 type continuousQueryResource struct {
-	conn *client.Client
+	clientResource
 }
 
 type continuousQueryModel struct {
@@ -74,15 +74,6 @@ func (r *continuousQueryResource) Schema(_ context.Context, _ resource.SchemaReq
 			},
 		},
 	}
-}
-
-func (r *continuousQueryResource) Configure(_ context.Context, req resource.ConfigureRequest, resp *resource.ConfigureResponse) {
-	conn, err := clientFromProviderData(req.ProviderData)
-	if err != nil {
-		resp.Diagnostics.AddError("Unexpected provider data", err.Error())
-		return
-	}
-	r.conn = conn
 }
 
 func (r *continuousQueryResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
