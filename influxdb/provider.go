@@ -20,6 +20,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/types"
+	"github.com/hashicorp/terraform-plugin-log/tflog"
 	"github.com/influxdata/influxdb/client"
 )
 
@@ -135,6 +136,14 @@ func (p *influxdbProvider) Configure(ctx context.Context, req provider.Configure
 		return
 	}
 
+	tflog.Debug(ctx, "Configuring InfluxDB client", map[string]any{
+		"url":             clientConfig.URL.Redacted(),
+		"username":        clientConfig.Username,
+		"timeout":         clientConfig.Timeout.String(),
+		"skip_ssl_verify": clientConfig.UnsafeSsl,
+		"custom_tls":      clientConfig.TLS != nil,
+	})
+
 	conn, err := client.NewClient(clientConfig)
 	if err != nil {
 		resp.Diagnostics.AddError("Unable to create InfluxDB client", err.Error())
@@ -143,10 +152,12 @@ func (p *influxdbProvider) Configure(ctx context.Context, req provider.Configure
 
 	// The server must already exist when the provider is used; dependencies
 	// between modules have to be managed by the configuration.
-	if _, _, err := conn.Ping(); err != nil {
+	rtt, version, err := conn.Ping()
+	if err != nil {
 		resp.Diagnostics.AddError("Unable to reach InfluxDB", fmt.Sprintf("error pinging server: %s", err))
 		return
 	}
+	tflog.Info(ctx, "Connected to InfluxDB", map[string]any{"version": version, "ping": rtt.String()})
 
 	resp.ResourceData = conn
 }
@@ -156,6 +167,11 @@ func (p *influxdbProvider) Configure(ctx context.Context, req provider.Configure
 func newClientConfig(config providerModel) (client.Config, error) {
 	u, err := url.Parse(stringOrEnv(config.URL, "INFLUXDB_URL", defaultURL))
 	if err != nil {
+		// The parse error repeats the URL, which can hold a password.
+		var urlErr *url.Error
+		if errors.As(err, &urlErr) {
+			err = urlErr.Err
+		}
 		return client.Config{}, fmt.Errorf("url: %w", err)
 	}
 
@@ -306,27 +322,38 @@ func clientFromProviderData(data any) (*client.Client, error) {
 	return conn, nil
 }
 
-func exec(conn *client.Client, query string) error {
-	resp, err := conn.Query(client.Query{
-		Command: query,
-	})
-	if err != nil {
-		return err
-	}
-	if resp.Error() != nil {
-		return resp.Error()
-	}
-	return nil
+func exec(ctx context.Context, conn *client.Client, query string) error {
+	_, err := queryResponse(ctx, conn, query)
+	return err
 }
 
 // queryResponse runs a query and returns its response, or the query or response error.
-func queryResponse(conn *client.Client, query string) (*client.Response, error) {
-	resp, err := conn.Query(client.Query{Command: query})
+// The statement is logged at debug level; callers mask secrets in it with
+// tflog.MaskAllFieldValuesStrings on ctx.
+func queryResponse(ctx context.Context, conn *client.Client, query string) (*client.Response, error) {
+	tflog.Debug(ctx, "Running InfluxQL statement", map[string]any{"statement": query})
+	resp, err := conn.QueryContext(ctx, client.Query{Command: query})
 	if err != nil {
-		return nil, err
+		return nil, redactQueryURL(err)
 	}
 	if resp.Error() != nil {
 		return nil, resp.Error()
 	}
 	return resp, nil
+}
+
+// redactQueryURL removes the query string from the URL in transport errors.
+// The client sends the statement in the query string, so the URL can hold a
+// password from CREATE USER or SET PASSWORD.
+func redactQueryURL(err error) error {
+	var urlErr *url.Error
+	if !errors.As(err, &urlErr) {
+		return err
+	}
+	u, parseErr := url.Parse(urlErr.URL)
+	if parseErr != nil {
+		return fmt.Errorf("%s request to InfluxDB: %w", urlErr.Op, urlErr.Err)
+	}
+	u.RawQuery = ""
+	return &url.Error{Op: urlErr.Op, URL: u.Redacted(), Err: urlErr.Err}
 }

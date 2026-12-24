@@ -100,14 +100,14 @@ func (r *continuousQueryResource) Create(ctx context.Context, req resource.Creat
 		resample = " RESAMPLE " + s
 	}
 
-	if err := exec(r.conn, fmt.Sprintf("CREATE CONTINUOUS QUERY %q ON %q%s BEGIN %s END", name, database, resample, plan.Query.ValueString())); err != nil {
-		resp.Diagnostics.AddError("Unable to create continuous query", err.Error())
+	if err := exec(ctx, r.conn, fmt.Sprintf("CREATE CONTINUOUS QUERY %q ON %q%s BEGIN %s END", name, database, resample, plan.Query.ValueString())); err != nil {
+		resp.Diagnostics.AddError("Unable to create continuous query", fmt.Sprintf("continuous query %q on database %q: %s", name, database, err))
 		return
 	}
 
-	exists, err := continuousQueryExists(r.conn, name, database)
+	exists, err := continuousQueryExists(ctx, r.conn, name, database)
 	if err != nil {
-		resp.Diagnostics.AddError("Unable to read continuous queries", err.Error())
+		resp.Diagnostics.AddError("Unable to read continuous queries", fmt.Sprintf("continuous query %q on database %q: %s", name, database, err))
 		return
 	}
 	if !exists {
@@ -132,9 +132,9 @@ func (r *continuousQueryResource) Read(ctx context.Context, req resource.ReadReq
 		return
 	}
 
-	exists, err := continuousQueryExists(r.conn, name, database)
+	exists, err := continuousQueryExists(ctx, r.conn, name, database)
 	if err != nil {
-		resp.Diagnostics.AddError("Unable to read continuous queries", err.Error())
+		resp.Diagnostics.AddError("Unable to read continuous queries", fmt.Sprintf("continuous query %q on database %q: %s", name, database, err))
 		return
 	}
 	if !exists {
@@ -159,20 +159,20 @@ func (r *continuousQueryResource) Delete(ctx context.Context, req resource.Delet
 		return
 	}
 
-	if err := exec(r.conn, fmt.Sprintf("DROP CONTINUOUS QUERY %q ON %q", state.Name.ValueString(), state.Database.ValueString())); err != nil {
-		resp.Diagnostics.AddError("Unable to drop continuous query", err.Error())
+	if err := exec(ctx, r.conn, fmt.Sprintf("DROP CONTINUOUS QUERY %q ON %q", state.Name.ValueString(), state.Database.ValueString())); err != nil {
+		resp.Diagnostics.AddError("Unable to drop continuous query", fmt.Sprintf("continuous query %q on database %q: %s", state.Name.ValueString(), state.Database.ValueString(), err))
 	}
 }
 
-func continuousQueryExists(conn *client.Client, name, database string) (bool, error) {
+func continuousQueryExists(ctx context.Context, conn *client.Client, name, database string) (bool, error) {
 	// InfluxDB has no command to check for a single continuous query, so the
 	// list of all continuous queries is searched.
-	resp, err := queryResponse(conn, "SHOW CONTINUOUS QUERIES")
+	resp, err := queryResponse(ctx, conn, "SHOW CONTINUOUS QUERIES")
 	if err != nil {
 		return false, err
 	}
 
-	for _, series := range resp.Results[0].Series {
+	for _, series := range resultSeries(resp) {
 		if series.Name != database {
 			continue
 		}
