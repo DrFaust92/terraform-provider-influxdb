@@ -2,7 +2,7 @@ version: "2.2"
 
 services:
   influxdb:
-    image: influxdb:1.12
+    image: influxdb:1.13
     ports:
     - "8086:8086"
     environment:
